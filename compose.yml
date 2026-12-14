@@ -10,6 +10,9 @@ services:
     environment:
       XCLIP_MODEL_PATH: /models/xclip/snapshots/${XCLIP_MODEL_REVISION:?Set XCLIP_MODEL_REVISION in .env}
       XCLIP_DEVICE: cuda
+      XCLIP_MAX_BATCH_SIZE: ${XCLIP_MAX_BATCH_SIZE:-8}
+      XCLIP_BATCH_WAIT_MS: ${XCLIP_BATCH_WAIT_MS:-20}
+      XCLIP_MAX_QUEUE: ${XCLIP_MAX_QUEUE:-128}
       HF_HOME: /models/cache
     volumes:
       - "${XCLIP_MODEL_PATH:?Set XCLIP_MODEL_PATH in .env}:/models/xclip:ro"
@@ -19,7 +22,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["${XCLIP_GPU:-0}"]
+              device_ids: ["${XCLIP_GPU:-1}"]
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7000/health', timeout=5)"]
@@ -31,7 +34,7 @@ services:
   caption:
     build: .
     image: video-vision-services:gpu
-    container_name: minicpm-caption-service
+    container_name: caption-service
     restart: unless-stopped
     command: ["uvicorn", "app.caption_main:app", "--host", "0.0.0.0", "--port", "7000", "--workers", "1"]
     ports:
@@ -39,6 +42,11 @@ services:
     environment:
       CAPTION_MODEL_PATH: /models/minicpm/snapshots/${CAPTION_MODEL_REVISION:?Set CAPTION_MODEL_REVISION in .env}
       CAPTION_DEVICE_MAP: auto
+      CAPTION_MAX_BATCH_SIZE: ${CAPTION_MAX_BATCH_SIZE:-5}
+      CAPTION_VIDEO_CHUNKS_IN_FLIGHT: ${CAPTION_VIDEO_CHUNKS_IN_FLIGHT:-5}
+      CAPTION_MAX_VIDEO_SECONDS: ${CAPTION_MAX_VIDEO_SECONDS:-3600}
+      CAPTION_BATCH_WAIT_MS: ${CAPTION_BATCH_WAIT_MS:-50}
+      CAPTION_MAX_QUEUE: ${CAPTION_MAX_QUEUE:-64}
       HF_HOME: /models/cache
     volumes:
       - "${CAPTION_MODEL_PATH:?Set CAPTION_MODEL_PATH in .env}:/models/minicpm:ro"
@@ -56,3 +64,4 @@ services:
       timeout: 10s
       retries: 3
       start_period: 900s
+### all of them take 6.5 GB and 5 concurrent caption and xclip 8
