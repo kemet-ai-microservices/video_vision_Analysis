@@ -30,7 +30,14 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from loguru import logger
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
-from app.batching import MicroBatcher, QueueFullError, env_float, env_int
+from app.batching import (
+    MicroBatcher,
+    QueueFullError,
+    env_float,
+    env_int,
+    release_exception,
+    release_torch_memory,
+)
 from app.video_utils import VideoClip, VideoFile, plan_chunks, to_srt
 
 DEFAULT_IMAGE_PROMPT = "Describe the image in detail."
@@ -219,6 +226,7 @@ class MiniCPMCaptionEngine:
             if len(idx) < 2:
                 continue
             batch = [requests[i] for i in idx]
+            failed = False
             try:
                 outputs = (
                     self._generate_videos(batch) if batch[0].is_video
@@ -231,6 +239,11 @@ class MiniCPMCaptionEngine:
                     "Batched caption of {} {} failed ({}: {}); retrying one by one",
                     len(idx), label, type(exc).__name__, exc,
                 )
+                release_exception(exc)
+                failed = True
+            # Outside the except block, so the failed batch's tensors are
+            # really gone before the one-by-one retry.
+            if failed:
                 self._empty_cache()
 
         # Anything not done yet (singletons and fallbacks): one per generate.
@@ -245,8 +258,9 @@ class MiniCPMCaptionEngine:
                     f"video chunk {request.video.start:.1f}-{request.video.end:.1f}s"
                     if request.is_video else request.image_path,
                 )
+                results[i] = release_exception(exc)
+            if isinstance(results[i], BaseException):
                 self._empty_cache()
-                results[i] = exc
         return results  # type: ignore[return-value]
 
     @staticmethod
@@ -267,6 +281,7 @@ batcher: MicroBatcher[CaptionRequest, str] = MicroBatcher(
     max_batch_size=env_int("CAPTION_MAX_BATCH_SIZE", 4),
     max_wait_ms=env_float("CAPTION_BATCH_WAIT_MS", 50),
     max_queue=env_int("CAPTION_MAX_QUEUE", 64),
+    on_idle=release_torch_memory,
 )
 MAX_VIDEO_SECONDS = env_float("CAPTION_MAX_VIDEO_SECONDS", 3600)
 # Chunks of ONE video decoded and queued at the same time. Lets a single long

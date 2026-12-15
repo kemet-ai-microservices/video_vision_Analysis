@@ -14,6 +14,12 @@ services:
       XCLIP_BATCH_WAIT_MS: ${XCLIP_BATCH_WAIT_MS:-20}
       XCLIP_MAX_QUEUE: ${XCLIP_MAX_QUEUE:-128}
       HF_HOME: /models/cache
+      # memory goes back after each request (models stay loaded):
+      # less VRAM fragmentation, and big RAM buffers (frames) are returned
+      # to the OS when freed instead of staying in glibc's heap
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_MMAP_THRESHOLD_: "131072"
     volumes:
       - "${XCLIP_MODEL_PATH:?Set XCLIP_MODEL_PATH in .env}:/models/xclip:ro"
       - "${HF_CACHE_PATH:-./cache}:/models/cache"
@@ -48,6 +54,12 @@ services:
       CAPTION_BATCH_WAIT_MS: ${CAPTION_BATCH_WAIT_MS:-50}
       CAPTION_MAX_QUEUE: ${CAPTION_MAX_QUEUE:-64}
       HF_HOME: /models/cache
+      # memory goes back after each request (models stay loaded):
+      # less VRAM fragmentation, and big RAM buffers (frames) are returned
+      # to the OS when freed instead of staying in glibc's heap
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_MMAP_THRESHOLD_: "131072"
     volumes:
       - "${CAPTION_MODEL_PATH:?Set CAPTION_MODEL_PATH in .env}:/models/minicpm:ro"
       - "${HF_CACHE_PATH:-./cache}:/models/cache"
@@ -64,4 +76,45 @@ services:
       timeout: 10s
       retries: 3
       start_period: 900s
+
+  siglip:
+    build: .
+    image: video-vision-services:gpu
+    container_name: siglip-service
+    restart: unless-stopped
+    command: ["uvicorn", "app.siglip_main:app", "--host", "0.0.0.0", "--port", "7000", "--workers", "1"]
+    ports:
+      - "127.0.0.1:${SIGLIP_PORT:-8500}:7000"
+    environment:
+      # snapshot files link into the hub-wide blobs/ folder, so the whole hub
+      # cache is mounted (read-only), not just the model folder
+      SIGLIP_MODEL_PATH: /hub/models--google--siglip2-base-patch16-naflex/snapshots/${SIGLIP_MODEL_REVISION:?Set SIGLIP_MODEL_REVISION in .env}
+      SIGLIP_DEVICE: cuda
+      SIGLIP_MAX_BATCH_SIZE: ${SIGLIP_MAX_BATCH_SIZE:-128}
+      SIGLIP_BATCH_WAIT_MS: ${SIGLIP_BATCH_WAIT_MS:-10}
+      SIGLIP_MAX_QUEUE: ${SIGLIP_MAX_QUEUE:-4096}
+      SIGLIP_MAX_IMAGES_PER_REQUEST: ${SIGLIP_MAX_IMAGES_PER_REQUEST:-256}
+      HF_HOME: /models/cache
+      # memory goes back after each request (models stay loaded):
+      # less VRAM fragmentation, and big RAM buffers (frames) are returned
+      # to the OS when freed instead of staying in glibc's heap
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_MMAP_THRESHOLD_: "131072"
+    volumes:
+      - "${SIGLIP_HF_HUB:?Set SIGLIP_HF_HUB in .env}:/hub:ro"
+      - "${HF_CACHE_PATH:-./cache}:/models/cache"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${SIGLIP_GPU:-1}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
 ### all of them take 6.5 GB and 5 concurrent caption and xclip 8

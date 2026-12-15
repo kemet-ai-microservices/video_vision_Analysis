@@ -13,6 +13,8 @@ import asyncio
 import os
 import time
 from dataclasses import dataclass, field
+import gc
+import traceback
 from typing import Any, Callable, Generic, Sequence, TypeVar
 
 from loguru import logger
@@ -40,6 +42,7 @@ class MicroBatcher(Generic[T, R]):
         max_batch_size: int,
         max_wait_ms: float,
         max_queue: int,
+        on_idle: Callable[[], None] | None = None,
     ) -> None:
         if max_batch_size < 1:
             raise ValueError("max_batch_size must be >= 1")
@@ -48,6 +51,10 @@ class MicroBatcher(Generic[T, R]):
         self.max_batch_size = max_batch_size
         self.max_wait = max(0.0, max_wait_ms) / 1000.0
         self.max_queue = max_queue
+        # Called (in a worker thread) after a batch when nothing else is
+        # queued: lets the service give per-request memory back while the
+        # model itself stays loaded.
+        self.on_idle = on_idle
         self._queue: asyncio.Queue[_Pending[T]] | None = None
         self._worker: asyncio.Task | None = None
         self.in_flight = 0
@@ -84,6 +91,31 @@ class MicroBatcher(Generic[T, R]):
                 f"{self.name} queue is full ({self.max_queue} pending requests)"
             ) from exc
         return await future
+
+    async def submit_many(self, items: Sequence[T]) -> list[R]:
+        """Queue several items at once (all or none) and wait for all results.
+
+        Each item is batched on its own, so items of one request can share a
+        batch with items of other requests. If the queue cannot hold all of
+        them, nothing is queued and ``QueueFullError`` is raised.
+        """
+        if self._queue is None:
+            raise RuntimeError(f"{self.name} batcher is not running")
+        if self.max_queue > 0 and self._queue.qsize() + len(items) > self.max_queue:
+            raise QueueFullError(
+                f"{self.name} queue is full ({self.queued}/{self.max_queue} pending items)"
+            )
+        loop = asyncio.get_running_loop()
+        futures = [loop.create_future() for _ in items]
+        for item, future in zip(items, futures):
+            self._queue.put_nowait(_Pending(item, future))
+        try:
+            return list(await asyncio.gather(*futures))
+        except BaseException:
+            # client gone or one item failed: let the worker skip the rest
+            for future in futures:
+                future.cancel()
+            raise
 
     async def _collect(self) -> list[_Pending[T]]:
         assert self._queue is not None
@@ -123,7 +155,7 @@ class MicroBatcher(Generic[T, R]):
                     )
             except Exception as exc:  # whole-batch failure
                 logger.exception("{} batch of {} failed", self.name, len(batch))
-                results = [exc] * len(batch)
+                results = [release_exception(exc)] * len(batch)
             finally:
                 self.in_flight = 0
 
@@ -140,6 +172,17 @@ class MicroBatcher(Generic[T, R]):
                     pending.future.set_exception(result)
                 else:
                     pending.future.set_result(result)
+
+            # Drop this batch's inputs/results now instead of keeping them
+            # alive until the next request arrives (can be GBs of frames).
+            del batch, results
+            pending = result = None  # noqa: F841
+
+            if self.on_idle is not None and self.queued == 0:
+                try:
+                    await asyncio.to_thread(self.on_idle)
+                except Exception:  # noqa: BLE001 - never kill the worker
+                    logger.exception("{} on_idle cleanup failed", self.name)
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -159,3 +202,24 @@ def env_int(name: str, default: int) -> int:
 def env_float(name: str, default: float) -> float:
     value = os.environ.get(name)
     return float(value) if value not in (None, "") else default
+
+
+def release_exception(exc: BaseException) -> BaseException:
+    """Drop the frames a traceback keeps alive (they can hold GPU tensors).
+
+    The message is kept; only the local variables of the failed call go.
+    """
+    if exc.__traceback__ is not None:
+        traceback.clear_frames(exc.__traceback__)
+    return exc
+
+
+def release_torch_memory() -> None:
+    """Free per-request memory: collect reference cycles, then hand cached
+    CUDA blocks no tensor uses back to the driver. Loaded weights are live
+    tensors, so they are never touched."""
+    gc.collect()
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()

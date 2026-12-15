@@ -15,7 +15,14 @@ from loguru import logger
 from PIL import Image, UnidentifiedImageError
 from transformers import XCLIPModel, XCLIPProcessor
 
-from app.batching import MicroBatcher, QueueFullError, env_float, env_int
+from app.batching import (
+    MicroBatcher,
+    QueueFullError,
+    env_float,
+    env_int,
+    release_exception,
+    release_torch_memory,
+)
 
 ClassifyResult = tuple[str, dict[str, float]]
 
@@ -110,21 +117,23 @@ class XCLIPEngine:
         try:
             return list(self._forward(requests))
         except Exception as exc:  # noqa: BLE001 - fall back to sequential
+            release_exception(exc)
             if len(requests) == 1:
                 return [exc]
             logger.warning(
                 "Batched XCLIP of {} failed ({}); retrying one by one",
                 len(requests), exc,
             )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        # Outside the except block, so the failed batch's tensors are gone.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         results: list[ClassifyResult | BaseException] = []
         for request in requests:
             try:
                 results.append(self._forward([request])[0])
             except Exception as exc:  # noqa: BLE001 - reported per request
-                results.append(exc)
+                results.append(release_exception(exc))
         return results
 
     def unload(self) -> None:
@@ -141,6 +150,7 @@ batcher: MicroBatcher[XCLIPRequest, ClassifyResult] = MicroBatcher(
     max_batch_size=env_int("XCLIP_MAX_BATCH_SIZE", 8),
     max_wait_ms=env_float("XCLIP_BATCH_WAIT_MS", 20),
     max_queue=env_int("XCLIP_MAX_QUEUE", 128),
+    on_idle=release_torch_memory,
 )
 
 

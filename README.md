@@ -181,3 +181,45 @@ concurrently. XCLIP scores are identical either way. MiniCPM samples by default
 (`do_sample=true`), so caption wording varies between runs whether or not
 requests are batched. With greedy decoding, batched and single outputs match
 except for small drift late in long captions, caused by bf16 arithmetic.
+
+## SigLIP embedding service (port 8500)
+
+`siglip-service` keeps SigLIP2 (`google/siglip2-base-patch16-naflex`) loaded
+and returns L2-normalised image and text embeddings in one vector space.
+
+Settings in `.env`: `SIGLIP_HF_HUB` is the Hugging Face **hub** folder (the one
+containing `models--google--siglip2-base-patch16-naflex`), because the snapshot
+files link into the hub-wide `blobs/` folder. `SIGLIP_MODEL_REVISION` is the
+snapshot id. `SIGLIP_GPU` and `SIGLIP_PORT` set the GPU and the port.
+
+```bash
+docker compose up -d --build siglip
+
+# images: multipart field "images", up to 256 per request
+curl -X POST http://127.0.0.1:8500/v1/embed/images \
+  -F 'images=@a.png' -F 'images=@b.png' -F 'encoding=json'
+
+# texts: same vector space as the images (image @ text.T = similarity)
+curl -X POST http://127.0.0.1:8500/v1/embed/text \
+  -H 'Content-Type: application/json' \
+  -d '{"texts": ["a presentation slide", "a person talking to the camera"], "encoding": "json"}'
+```
+
+The response holds `count` and `dim` (768). With `encoding=json` it holds
+`embeddings`. With `f16_b64` (the default) or `f32_b64` it holds
+`embeddings_b64`: little-endian, row-major, `count x dim`. Send lossless images
+(PNG or WebP), because JPEG artifacts move the vectors.
+
+Batching uses the same `MicroBatcher` as the other services. The difference is
+that SigLIP counts **images**, not requests. Each uploaded image is queued on
+its own, so one GPU pass can mix images from several requests. A request's
+images are queued all together or not at all. If a batched pass fails, that
+batch is retried one image at a time. Text requests run directly and share a
+GPU lock with the image batches.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIGLIP_MAX_BATCH_SIZE` | 128 | Maximum images per GPU pass. |
+| `SIGLIP_BATCH_WAIT_MS` | 10 | How long the worker waits for a batch to fill. |
+| `SIGLIP_MAX_QUEUE` | 4096 | Maximum queued images. A request that does not fit gets `503` with `Retry-After`. |
+| `SIGLIP_MAX_IMAGES_PER_REQUEST` | 256 | Maximum images in one request. |
